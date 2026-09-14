@@ -1,6 +1,6 @@
 # MiniMax H3 speed-up notes
 
-Field notes from three weeks (2026-08-14 → 09-05) of running [MiniMax H3](https://huggingface.co/MiniMaxAI)
+Field notes from a month (2026-08-14 → 09-14) of running [MiniMax H3](https://huggingface.co/MiniMaxAI)
 — the open-weight video+audio diffusion model — on a single RTX 5090 (32 GB, WSL2, ComfyUI 0.33)
 for a home lip-sync music-video studio, plus a 4090 worker and an Apple Silicon machine.
 
@@ -19,6 +19,15 @@ Everything here is measured on that setup. The full write-up (Japanese) is
 
 A 7.6 s reference-driven lip-sync segment went 127 s → **69 s**.
 
+Then a 3-step distillation (TaoMate-H3, row 3b) on top: a 5.9 s portrait clip 124 s → **54 s**
+(vs Turbo 8-step), a 9.6 s 1280×704 lip-sync segment 109–119 s → **91–95 s** (vs the 4-step LoRA).
+At 640×352 a reference-driven clip takes **1.4–2.4× the duration of its own audio** to generate
+(7–13 s for a 5–7 s reply, of which 3–4 s is fixed cost), which is what makes "generate the whole spoken
+answer as one clip, then dissolve between answers" usable for a talking avatar. (512×288 is below the floor —
+identity drops to 0.26–0.30, under the 0.28 same-person line. For calibration: training an audio-driven
+LoRA for LTX-2.5 for 16 h on 988 HDTF clips scored *lower* on the same vowel metric than H3 + TaoMate
+with no training at all.)
+
 ## What's in here
 
 | # | technique | measured effect | origin |
@@ -26,6 +35,7 @@ A 7.6 s reference-driven lip-sync segment went 127 s → **69 s**.
 | 1 | int8 ConvRot weights (Comfy-Org) | 21 GB fits the 5090; true quantization error **0.90 %** (the 0.17 % quoted in the converter is re-encoding of already-int8 weights, not quantization error) | official / **our measurement** |
 | 2 | Turbo LoRA, 8 steps | 2.2× vs 20 steps; Japanese text baked into the frame stays legible at 8 steps | official |
 | 3 | FastH3 4-step LoRA (FastVideo DMD2, dense) converted to ComfyUI | 1.87× vs Turbo 8-step (118 s vs 225 s); identity and lip-sync intact; zero failures over a 30-segment MV | LoRA: FastVideo / **converter: ours** |
+| 3b | TaoMate-H3 3-step LoRA (Alibaba TaoLive's live-streaming runtime), used standalone | text/image-driven: same identity as the 4-step LoRA at **1.4–2× the speed** (29–31 s → 15–19 s at 832×480). Production lengths: **2.2×** vs Turbo 8-step, **1.2×** vs the 4-step LoRA (4→3 steps is only 3/4, and fixed costs don't shrink). The runtime itself needs 4/8 GPUs + FA3 + vLLM and does not run here — only the LoRA is usable. **Reference+audio lip-sync looked unusable in a small test and reversed under production conditions** (see below) | LoRA: TaoLive, ComfyUI port: CZMartin22 / **schedule recovery + measurements: ours** |
 | 4 | comfy-kitchen INT8 attention | sampler ≈ **2×** on the 5090 (99→54 s, 91→45 s); on a 4090 with Q4_K_M GGUF 1.34× at 124 f and **1.79×** (sampler; 1.69× total) at the production length of 328 f — the short clip was hiding it behind fixed costs. VAE decode unchanged (43.5→43.6 s), so it really only touches attention. ArcFace identity and lip correlation unchanged | feature: ComfyUI / **H3 measurements + production rollout: ours** |
 | 5 | width 1280 → 1216 | VAE decode tiles 28→24, total **−15 %**. Bigger tiles are a dead end: 512/768/untiled decode is no faster (13.0→12.2 s) and the picture breaks (PSNR 40→21 dB, a 16×16-token grid) — the decoder is a 256-px ViT. Its time is 75 % fp16 GEMM, 9 % attention, so INT8 attention won't help the VAE either. Beware: ComfyUI's `VAE.decode` silently falls back to tiled decode on OOM. (MLX side: TAEH3 decodes 133× faster at PSNR-Y 25.8 dB — preview only) | ours (TAEH3: m4max) |
 | 6 | pull-based distributed segment queue (5090 + 4090) | 28-segment MV 3.8 h → 2.7 h; grouping same-kind jobs per worker keeps model swap cost at 55 s instead of 210 s | ours (design) |
@@ -36,8 +46,9 @@ A 7.6 s reference-driven lip-sync segment went 127 s → **69 s**.
 | 10b | NVIDIA Sol-H3 (Sol-Engine, Sep 2026) | its "few-step adapter" is the FastH3 4-step LoRA (T2V/I2V) and lightx2v's ref2v 4-step (Ref2VA) — the two we already run; Sol-Attn (training-free query-dependent block-sparse attention) is wired into the Ulysses all-to-all and the engine **refuses one GPU** (`"SOL attention requires 2, 4, or 8 GPU processes"`) — the single-GPU 13.7 s/124 f B300 number is dense. The kernel has an unvalidated `sm120` CuTe-DSL path and a Triton reference, but it is bf16-only (would replace, not stack on, INT8 attention) and the source itself warns that a visual metric overrates it on H3 and that dialogue fell apart in one test, so audio rows are kept dense. Fused Norm/RoPE/SwiGLU and precomputed AdaLN are already in ComfyUI 0.33 / the pruned checkpoint | not usable (nothing new for one GPU) |
 | 11 | alibaba-pai Acc-LoRAs | not LoRAs: PDD weights (`pdd_num_steps: 32`, `proj_out (32, 96, 5376)`) — needs a PDD sampler ComfyUI doesn't have | not usable |
 | 12–13 | ops: don't poll ComfyUI's HTTP during sampling (it stalls 18–43 s); ComfyUI *degrades* (1.8× slower clips) before its CUDA context dies — restart on that signal | ours |
+| 14 | ops: don't trust a "LoRA attached" log line across backends. `208 patches attached` prints on the int8-ConvRot path and **never on the GGUF path** (whose own `Q4_K (208)` is a count of quantized tensors — same number, different thing). Verify by pixel-diffing with and without the LoRA | ours |
 
-### Two findings worth pulling out
+### Three findings worth pulling out
 
 **Converting diffusers-format H3 LoRAs to ComfyUI: the fused `fc1` halves are swapped.**
 diffusers stores `[value; gate]`, ComfyUI's H3 stores `[gate; value]`. Shapes match, so nothing errors —
@@ -54,6 +65,26 @@ so dropping stays the default.
 (of 50; the rest were not checked). As far as tested, the 4-step distillation lives only in the `adaln` weights (`[96768, 2688]` full vs `[96768, 8]` pruned).
 The pruned table satisfies `z(i) = B · silu(temb(t))` with residual 2.4e-6 (`i/1024 = t`), so an adaln
 LoRA trained on the pruned model can be lifted to full rank with `ΔW_full = ΔW_pruned @ Z @ pinv(C)`.
+
+**A distilled LoRA can flip sign between a small test and production conditions.**
+TaoMate-H3 is distilled on the text/image path (fl2va), so there is a clean argument that it cannot help
+the reference+audio path (ref2va) our lip-sync studio runs on. A small test agreed: at 832×480 on *speech*,
+ArcFace identity fell 0.53/0.54 → 0.42/0.45 and the lip-envelope correlation went +0.01/+0.02 → **−0.10/−0.14**.
+We had written "unusable for lip-sync" before re-measuring on three real MV segments (*singing*, 1280×704,
+same seeds, same reference image and vocal): identity against the reference was **higher on all three**
+(0.19→0.46, 0.46→0.51, 0.54→0.63) and the mouth moves. The cause is a bias, not an improvement:
+TaoMate draws the subject **larger and facing the camera**, ignoring "stands small in a dark wet street"
+and giving a bright close-up instead. That is worse prompt adherence and better identity, and for a music
+video the second one is what you want. The cost is real — scene instructions (darkness, locked camera,
+hands still) bind less tightly than with the 4- or 8-step LoRAs. Rule we took from it: **a small test can
+only tell you nothing is broken; the adopt/reject decision has to be made at production resolution,
+length and material, because the sign of the difference can change.**
+
+Two smaller notes from the same port: the TaoMate adapter is saved under MiniMax's own module names
+(fused `qkv_proj`, `fc1` as-is), so none of the reordering below is needed — the ComfyUI conversion is
+**bit-identical to the original on all 416 tensors**. And its 3-step schedule is recoverable from the
+runtime: it builds a 50-step shifted-linear schedule (video shift 12, audio shift 3) and uses indices
+(0, 16, 33, 49); ComfyUI's euler + simple, 3 steps, SigmaShift 12/3, CFG 1.0 matches that to within 0.5 %.
 
 **Rebasing FastH3's adaln onto the pruned table works mathematically and buys nothing.**
 [`tools/h3_adaln_rebase.py`](tools/h3_adaln_rebase.py) evaluates both models' modulation curves on the
@@ -98,6 +129,7 @@ only meaningful on the curve, so rebase from full weights, not from the LoRA.
 3. Discard the cold first run; change the seed between runs (ComfyUI caches identical graphs → 0.1 s).
 4. Same shape ≠ same order. Prove the order of fused weights by splitting and merging before you trust a conversion.
 5. Profile per node — totals hide the VAE's fixed cost.
+6. Decide adoption at production conditions. A cheap small test (832×480, speech) reversed the sign of the TaoMate lip-sync result against the real thing (1280×704, singing).
 
 ## License
 
